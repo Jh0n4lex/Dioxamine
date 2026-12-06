@@ -31,7 +31,7 @@ class UsbPacketTransport(
     private val recvLock = ReentrantLock()
 
     // Read buffer aligned to USB maxPacketSize
-    private val readBuffer = ByteArray(maxOf(inEndpoint.maxPacketSize, 4096))
+    private val readBuffer = ByteArray(maxOf(inEndpoint.maxPacketSize, 16384))
     private var readBufferOffset = 0
     private var readBufferLength = 0
 
@@ -160,23 +160,35 @@ class UsbPacketTransport(
     }
 
     private fun readExact(buffer: ByteArray, length: Int, allowTimeoutRetry: Boolean) {
-        var bytesRead = 0
-        while (bytesRead < length) {
-            if (isClosed) throw AdbException.StreamClosed("USB transport closed during read")
-            val ret = readChunk(buffer, bytesRead, length - bytesRead)
-            if (ret == -1) {
-                if (allowTimeoutRetry && bytesRead == 0) {
-                    // Nothing committed yet for this field - safe for the caller (AdbConnection's
-                    // reader loop) to just call recv() again.
-                    throw AdbException.Timeout("USB bulk read timed out waiting for next packet")
-                }
-                // We're mid-frame (already read part of this field, or retry isn't allowed here).
-                // Can't safely resume without desyncing the wire - must be fatal.
-                throw AdbException.Transport("USB bulk read failed after $bytesRead/$length bytes (mid-frame timeout or error)")
+    var bytesRead = 0
+    var midFrameRetries = 0
+    val maxMidFrameRetries = 5
+    while (bytesRead < length) {
+        if (isClosed) throw AdbException.StreamClosed("USB transport closed during read")
+        val ret = readChunk(buffer, bytesRead, length - bytesRead)
+        if (ret == -1) {
+            if (allowTimeoutRetry && bytesRead == 0) {
+                // Nothing committed yet for this field - safe for the caller (AdbConnection's
+                // reader loop) to just call recv() again.
+                throw AdbException.Timeout("USB bulk read timed out waiting for next packet")
             }
-            bytesRead += ret
+            if (midFrameRetries < maxMidFrameRetries && !isClosed) {
+                midFrameRetries++
+                try {
+                    Thread.sleep(20)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw AdbException.StreamClosed("USB read interrupted")
+                }
+                continue
+            }
+            // Exhausted retries mid-frame - must be fatal.
+            throw AdbException.Transport("USB bulk read failed after $bytesRead/$length bytes (mid-frame timeout or error)")
         }
+        midFrameRetries = 0
+        bytesRead += ret
     }
+}
 
     override fun close() {
         if (isClosed) return

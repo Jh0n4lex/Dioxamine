@@ -70,7 +70,7 @@ class ScrcpySession(
     companion object {
         private const val TAG_CLIENT = "SCRCPY_CLIENT"
         private const val TAG_SERVER = "SCRCPY_SERVER"
-        private const val MAX_RECONNECT_ATTEMPTS = 5
+        private const val MAX_RECONNECT_ATTEMPTS = 1
         private const val RECONNECT_DELAY_MS = 800L
         private const val STABLE_SESSION_MS = 10_000L
     }

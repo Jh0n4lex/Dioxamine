@@ -75,6 +75,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.rhythmcache.dioxamine.R
 import io.github.rhythmcache.dioxamine.adb.AdbViewModel
 import io.github.rhythmcache.adb.AdbDeviceMode
+import io.github.rhythmcache.adb.AdbClient
+import io.github.rhythmcache.dioxamine.core.DeviceTransport
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
@@ -380,8 +382,12 @@ fun ScrcpyScreen(
         }
     }
 
-    fun startMirroring(holder: SurfaceHolder? = null) {
-        val activeClient = client ?: return
+    val reconnectScope = rememberCoroutineScope()
+    var currentSurfaceHolder by remember { mutableStateOf<SurfaceHolder?>(null) }
+    var isReconnecting by remember { mutableStateOf(false) }
+
+    fun startMirroring(holder: SurfaceHolder? = null, overrideClient: AdbClient? = null) {
+        val activeClient = overrideClient ?: client ?: return
         val validationErrors = config.validate(apiLevel)
         if (validationErrors.isNotEmpty()) {
             scrcpyVm.errorMessage = context.getString(R.string.scrcpy_invalid_config_prefix) + validationErrors.joinToString("\n") { "\u2022 $it" }
@@ -407,9 +413,34 @@ fun ScrcpyScreen(
                 scrcpyVm.videoHeight = h
             },
             onError = { msg ->
-                if (scrcpyVm.isMirroring) {
-                    scrcpyVm.errorMessage = msg
-                    scrcpyVm.stopMirroring()
+                if (scrcpyVm.isMirroring && !isReconnecting) {
+                    val currentId = activeId
+                    if (currentId != null && activeConn?.transport == DeviceTransport.USB) {
+                        isReconnecting = true
+                        AppLogger.w("ScrcpyScreen", "USB mirroring error ($msg). Reconnecting USB...")
+                        reconnectScope.launch {
+                            try {
+                                scrcpyVm.activeSession?.stop()?.join()
+                                scrcpyVm.activeSession = null
+                                val newClient = vm.reconnectUsb(currentId)
+                                if (newClient != null && scrcpyVm.isMirroring) {
+                                    isReconnecting = false
+                                    startMirroring(currentSurfaceHolder, overrideClient = newClient)
+                                } else {
+                                    isReconnecting = false
+                                    scrcpyVm.errorMessage = msg
+                                    scrcpyVm.stopMirroring()
+                                }
+                            } catch (e: Exception) {
+                                isReconnecting = false
+                                scrcpyVm.errorMessage = msg
+                                scrcpyVm.stopMirroring()
+                            }
+                        }
+                    } else {
+                        scrcpyVm.errorMessage = msg
+                        scrcpyVm.stopMirroring()
+                    }
                 }
             },
             onRecordingStateChanged = { recording ->
@@ -528,14 +559,16 @@ fun ScrcpyScreen(
                                 }
                             },
                             onSurfaceCreated = { holder ->
+                                currentSurfaceHolder = holder
                                 val existingSession = activeSession
                                 if (existingSession != null && isMirroring) {
                                     existingSession.attachSurface(holder.surface)
-                                } else {
+                                } else if (!isReconnecting) {
                                     startMirroring(holder)
                                 }
                             },
                             onSurfaceDestroyed = {
+                                currentSurfaceHolder = null
                                 activeSession?.detachSurface()
                             }
                         )

@@ -39,6 +39,8 @@ class AdbViewModel(
     var devices = mutableStateMapOf<String, DeviceConnection>()
         private set
 
+    private val usbDevices = mutableMapOf<String, UsbDevice>()
+
     // id of the device currently "selected" for running shell/native actions against
     var activeDeviceId by mutableStateOf<String?>(null)
         private set
@@ -199,49 +201,49 @@ class AdbViewModel(
     }
 
     private fun handleDeadConnection(id: String, conn: DeviceConnection) {
-    // close the dead client cleanly
-    runCatching { conn.client?.close() }
+        // close the dead client cleanly
+        runCatching { conn.client?.close() }
 
-    when (conn.transport) {
-        DeviceTransport.TCP -> {
-            // Auto-reconnect TCP/TLS devices in background
-            val isTls = id.startsWith("tls:")
-            val stripped = if (isTls) id.removePrefix("tls:") else id
-            val parts = stripped.split(":")
-            val host = parts.getOrNull(0) ?: return
-            val portInt = parts.getOrNull(1)?.toIntOrNull() ?: 5555
+        when (conn.transport) {
+            DeviceTransport.TCP -> {
+                // Auto-reconnect TCP/TLS devices in background
+                val isTls = id.startsWith("tls:")
+                val stripped = if (isTls) id.removePrefix("tls:") else id
+                val parts = stripped.split(":")
+                val host = parts.getOrNull(0) ?: return
+                val portInt = parts.getOrNull(1)?.toIntOrNull() ?: 5555
 
-            devices[id] = conn.copy(client = null, state = ConnectionState.Connecting)
-            viewModelScope.launch(Dispatchers.IO) {
-                try {
-                    val keyProvider = keyManager.createKeyProvider()
-                    val newClient = if (isTls) {
-                        AdbClient.connectTls(host = host, port = portInt, keyProvider = keyProvider, handshakeTimeoutMs = 15000)
-                    } else {
-                        AdbClient.connect(host = host, port = portInt, keyProvider = keyProvider, handshakeTimeoutMs = 15000)
+                devices[id] = conn.copy(client = null, state = ConnectionState.Connecting)
+                viewModelScope.launch(Dispatchers.IO) {
+                    try {
+                        val keyProvider = keyManager.createKeyProvider()
+                        val newClient = if (isTls) {
+                            AdbClient.connectTls(host = host, port = portInt, keyProvider = keyProvider, handshakeTimeoutMs = 15000)
+                        } else {
+                            AdbClient.connect(host = host, port = portInt, keyProvider = keyProvider, handshakeTimeoutMs = 15000)
+                        }
+                        val details = fetchDeviceDetails(newClient)
+                        devices[id] = conn.copy(
+                            client = newClient,
+                            state = ConnectionState.Connected(newClient),
+                            supportsShellV2 = details.supportsShellV2,
+                            androidVersion = details.androidVersion,
+                            apiLevel = details.apiLevel,
+                            model = details.model ?: conn.label,
+                            mode = newClient.deviceMode,
+                            isRoot = details.isRoot
+                        )
+                        AppLogger.i("ADB_VM", "AdbViewModel: Auto-reconnected $id successfully")
+                    } catch (e: Exception) {
+                        devices[id] = conn.copy(client = null, state = ConnectionState.Error("Connection lost: ${e.message}"))
                     }
-                    val details = fetchDeviceDetails(newClient)
-                    devices[id] = conn.copy(
-                        client = newClient,
-                        state = ConnectionState.Connected(newClient),
-                        supportsShellV2 = details.supportsShellV2,
-                        androidVersion = details.androidVersion,
-                        apiLevel = details.apiLevel,
-                        model = details.model ?: conn.label,
-                        mode = newClient.deviceMode,
-                        isRoot = details.isRoot
-                    )
-                    AppLogger.i("ADB_VM", "AdbViewModel: Auto-reconnected $id successfully")
-                } catch (e: Exception) {
-                    devices[id] = conn.copy(client = null, state = ConnectionState.Error("Connection lost: ${e.message}"))
                 }
             }
-        }
-        DeviceTransport.USB -> {
-            devices[id] = conn.copy(client = null, state = ConnectionState.Error("USB connection lost. Please reconnect."))
+            DeviceTransport.USB -> {
+                devices[id] = conn.copy(client = null, state = ConnectionState.Error("USB connection lost. Please reconnect."))
+            }
         }
     }
-}
 
     fun connectTcp() {
         val host = newIp.trim()
@@ -329,11 +331,11 @@ class AdbViewModel(
         }
     }
 
-
     fun connectUsb(usbManager: UsbManager, device: UsbDevice) {
         val serial = runCatching { device.serialNumber }.getOrNull() ?: device.deviceName
         val defaultLabel = (runCatching { device.productName }.getOrNull() ?: device.deviceName).ifBlank { serial }
         val id = "usb:$serial"
+        usbDevices[id] = device
         if (devices.containsKey(id) && devices[id]?.state is ConnectionState.Connected) return
 
         devices[id] = DeviceConnection(id, defaultLabel, DeviceTransport.USB, null, ConnectionState.Connecting)
@@ -381,6 +383,63 @@ class AdbViewModel(
             } catch (e: Exception) {
                 devices[id] = DeviceConnection(id, defaultLabel, DeviceTransport.USB, null, ConnectionState.Error(e.message ?: "USB connection failed"))
             }
+        }
+    }
+
+    suspend fun reconnectUsb(id: String): AdbClient? {
+        val ctx = context ?: return null
+        val usbManager = ctx.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return null
+        val conn = devices[id] ?: return null
+        if (conn.transport != DeviceTransport.USB) return null
+
+        withContext(Dispatchers.IO) {
+            runCatching { conn.client?.close() }
+        }
+        devices[id] = conn.copy(client = null, state = ConnectionState.Connecting)
+        kotlinx.coroutines.delay(500)
+
+        return try {
+            val device = usbDevices[id]
+                ?: usbManager.deviceList.values.firstOrNull { UsbPacketTransport.findAdbInterface(it) != null }
+                ?: throw Exception("USB device not found")
+
+            if (!usbManager.hasPermission(device)) {
+                throw Exception("Missing USB permission")
+            }
+
+            val newClient = withContext(Dispatchers.IO) {
+                val iface = UsbPacketTransport.findAdbInterface(device)
+                    ?: throw Exception("No ADB USB interface found")
+                val (inEp, outEp) = UsbPacketTransport.findAdbEndpoints(iface)
+                    ?: throw Exception("Failed to locate USB bulk endpoints")
+                val connection = usbManager.openDevice(device)
+                    ?: throw Exception("Failed to open USB connection")
+                if (!connection.claimInterface(iface, true)) {
+                    connection.close()
+                    throw Exception("Failed to claim USB interface")
+                }
+                val transport = UsbPacketTransport(connection, iface, inEp, outEp)
+                val keyProvider = keyManager.createKeyProvider()
+                AdbClient.connect(transport = transport, keyProvider = keyProvider, handshakeTimeoutMs = 10000)
+            }
+
+            val details = withContext(Dispatchers.IO) { fetchDeviceDetails(newClient) }
+            devices[id] = conn.copy(
+                client = newClient,
+                state = ConnectionState.Connected(newClient),
+                supportsShellV2 = details.supportsShellV2,
+                androidVersion = details.androidVersion,
+                apiLevel = details.apiLevel,
+                model = details.model ?: conn.label,
+                mode = newClient.deviceMode,
+                isRoot = details.isRoot
+            )
+            AppLogger.i("ADB_VM", "Auto-reconnected USB $id successfully")
+            newClient
+        } catch (e: Exception) {
+            AppLogger.e("ADB_VM", "USB auto-reconnect failed: ${e.message}", e)
+            devices[id] = conn.copy(client = null, state = ConnectionState.Error("USB reconnect failed: ${e.message}"))
+            null
         }
     }
 
@@ -447,7 +506,6 @@ class AdbViewModel(
     }
 
     fun clearPairingError() { pairingError = null }
-
 
     fun disconnect(id: String) {
         val conn = devices[id] ?: return
@@ -544,22 +602,18 @@ class AdbViewModel(
                     else -> client.sideload.sideload(source)
                 }
 
-                
                 progressFlow.collect { progress ->
-                    
                     flashState = FlashUiState.Running(
                         percent = progress.percentage,
                         bytesTransferred = progress.bytesTransferred,
                         totalBytes = progress.totalBytes
                     )
                 }
-                
+
                 flashState = FlashUiState.Success
             } catch (e: Exception) {
-                
                 flashState = FlashUiState.Error(e.message ?: "Flash failed")
             } finally {
-                
                 try { pfd?.close() } catch (_: Exception) {}
                 flashPfd = null
             }

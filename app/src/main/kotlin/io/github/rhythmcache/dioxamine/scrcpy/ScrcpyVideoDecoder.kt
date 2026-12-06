@@ -18,7 +18,7 @@ import java.util.concurrent.CancellationException
 /**
  * Handles video decoding from scrcpy 5.x framed stream using Android MediaCodec.
  * Supported video codecs: H.264 (AVC), H.265 (HEVC), AV1, VP8, and VP9.
- * Uses reusable buffers to eliminate allocations on every frame.
+ * Uses reusable buffers and low-latency decoding options to minimize delay.
  */
 class ScrcpyDecoder(
     private var surface: Surface,
@@ -51,6 +51,16 @@ class ScrcpyDecoder(
         private const val PACKET_FLAG_SESSION = 1L shl 63
         private const val PACKET_FLAG_CONFIG = 1L shl 62
         private const val PACKET_FLAG_KEY_FRAME = 1L shl 61
+    }
+
+    private fun applyLowLatencyOptions(format: MediaFormat) {
+        // Real-time priority (0) for lowest possible decode scheduling delay
+        format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        } else {
+            format.setInteger("low-latency", 1)
+        }
     }
 
     fun attachRecorder(rec: ScrcpyRecorder) {
@@ -134,6 +144,7 @@ class ScrcpyDecoder(
         currentWidth = width
         currentHeight = height
         val format = MediaFormat.createVideoFormat(mimeType, width, height)
+        applyLowLatencyOptions(format)
 
         val config = lastConfigBytes
         if (config != null) {
@@ -338,25 +349,33 @@ class ScrcpyDecoder(
 
     private fun drainOutput(mc: MediaCodec, bufferInfo: MediaCodec.BufferInfo) {
         if (codec == null || isStoppedByUser()) return
+        var lastOutIndex = -1
         var outIndex = try { mc.dequeueOutputBuffer(bufferInfo, 0) } catch (e: IllegalStateException) {
             return
         }
         while (true) {
             when {
                 outIndex >= 0 -> {
-                    runCatching { mc.releaseOutputBuffer(outIndex, true) }
+                    // If multiple frames are already decoded, drop older ones to keep display latency minimal
+                    if (lastOutIndex >= 0) {
+                        runCatching { mc.releaseOutputBuffer(lastOutIndex, false) }
+                    }
+                    lastOutIndex = outIndex
                     outIndex = try { mc.dequeueOutputBuffer(bufferInfo, 0) } catch (e: IllegalStateException) {
-                        return
+                        break
                     }
                 }
                 outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     AppLogger.i(TAG, "drainOutput: format changed to ${mc.outputFormat}")
                     outIndex = try { mc.dequeueOutputBuffer(bufferInfo, 0) } catch (e: IllegalStateException) {
-                        return
+                        break
                     }
                 }
                 else -> break
             }
+        }
+        if (lastOutIndex >= 0) {
+            runCatching { mc.releaseOutputBuffer(lastOutIndex, true) }
         }
     }
 
@@ -393,6 +412,7 @@ class ScrcpyDecoder(
             currentHeight = height
 
             val format = MediaFormat.createVideoFormat(mimeType, width, height)
+            applyLowLatencyOptions(format)
             val config = lastConfigBytes
             if (config != null) {
                 format.setByteBuffer("csd-0", ByteBuffer.wrap(config))

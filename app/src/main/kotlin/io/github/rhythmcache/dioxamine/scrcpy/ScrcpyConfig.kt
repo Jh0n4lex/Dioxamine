@@ -81,7 +81,6 @@ data class ScrcpyConfig(
      * Returns the effective audio source, applying scrcpy's documented default:
      * switching video_source to "camera" implicitly switches default audio_source
      * to "mic" (unless the user explicitly chose one), and vice versa for "display" -> "output".
-     * See camera.md: "By default, it automatically switches audio source to microphone."
      */
     fun effectiveAudioSource(): String {
         if (audioSourceExplicit) return audioSource
@@ -98,6 +97,10 @@ data class ScrcpyConfig(
         parts.add("video=$videoEnabled")
         if (videoEnabled) {
             parts.add("video_codec=$videoCodec")
+            // Disable B-frames on H.264/H.265 for lowest encoding latency with clean recovery
+            if (videoCodec == "h264" || videoCodec == "h265") {
+                parts.add("video_codec_options=max-bframes=0,i-frame-interval=2")
+            }
             if (captureOrientation != null && captureOrientation != "0") {
                 parts.add("capture_orientation=$captureOrientation")
             }

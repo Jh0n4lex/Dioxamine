@@ -5,6 +5,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Build
 import io.github.rhythmcache.adb.AdbStream
 import io.github.rhythmcache.dioxamine.adb.readExactly
 import io.github.rhythmcache.dioxamine.core.AppLogger
@@ -16,7 +17,7 @@ import java.util.concurrent.CancellationException
 /**
  * Handles audio stream decoding from scrcpy using MediaCodec + AudioTrack playback.
  * Supported audio codecs: Opus, AAC, FLAC, and RAW (uncompressed PCM).
- * Uses reusable buffers and direct ByteBuffer writes to remove GC allocations.
+ * Configured for low-latency playback with minimal audio buffering.
  */
 class ScrcpyAudioDecoder {
     private var codec: MediaCodec? = null
@@ -118,6 +119,7 @@ class ScrcpyAudioDecoder {
                 }
                 isAAC = (mimeType == MediaFormat.MIMETYPE_AUDIO_AAC)
                 val format = MediaFormat.createAudioFormat(mimeType, sampleRate, channelCount)
+                format.setInteger(MediaFormat.KEY_PRIORITY, 0)
                 if (csdBytes != null) {
                     if (mimeType == MediaFormat.MIMETYPE_AUDIO_FLAC) {
                         val flacHeader = byteArrayOf(
@@ -135,12 +137,12 @@ class ScrcpyAudioDecoder {
                     if (mimeType == MediaFormat.MIMETYPE_AUDIO_OPUS) {
                         val preSkipVal = 312L * 1_000_000_000L / 48000L
                         val seekPreRollVal = 80_000_000L
-                        
+
                         val csd1Bytes = ByteArray(8)
                         ByteBuffer.wrap(csd1Bytes).order(java.nio.ByteOrder.nativeOrder()).putLong(preSkipVal)
                         val csd2Bytes = ByteArray(8)
                         ByteBuffer.wrap(csd2Bytes).order(java.nio.ByteOrder.nativeOrder()).putLong(seekPreRollVal)
-                        
+
                         format.setByteBuffer("csd-1", ByteBuffer.wrap(csd1Bytes))
                         format.setByteBuffer("csd-2", ByteBuffer.wrap(csd2Bytes))
                     }
@@ -283,11 +285,11 @@ class ScrcpyAudioDecoder {
             AudioFormat.ENCODING_PCM_16BIT
         )
 
-        audioTrack = AudioTrack.Builder()
+        val builder = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build()
             )
             .setAudioFormat(
@@ -297,13 +299,18 @@ class ScrcpyAudioDecoder {
                     .setChannelMask(channelMask)
                     .build()
             )
-            .setBufferSizeInBytes(maxOf(minBufferSize, 16384))
-            .build()
+            .setBufferSizeInBytes(maxOf(minBufferSize, 4096))
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        }
+
+        audioTrack = builder.build()
 
         audioTrack?.play()
         currentSampleRate = sampleRate
         currentChannelCount = channelCount
-        AppLogger.i(TAG, "ScrcpyAudioDecoder: Rebuilt AudioTrack for ${sampleRate}Hz, ${channelCount}ch")
+        AppLogger.i(TAG, "ScrcpyAudioDecoder: Rebuilt low-latency AudioTrack for ${sampleRate}Hz, ${channelCount}ch (buf=${maxOf(minBufferSize, 4096)})")
     }
 
     fun stop() {

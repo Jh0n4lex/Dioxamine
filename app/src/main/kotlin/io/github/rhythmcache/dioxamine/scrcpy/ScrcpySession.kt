@@ -3,6 +3,8 @@ package io.github.rhythmcache.dioxamine.scrcpy
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.SystemClock
 import android.view.SurfaceHolder
 import io.github.rhythmcache.adb.AdbClient
@@ -61,6 +63,7 @@ class ScrcpySession(
     private var audioDecoder: ScrcpyAudioDecoder? = null
     private var control: ScrcpyControl? = null
     private var recorder: ScrcpyRecorder? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     private var videoWidth = 0
     private var videoHeight = 0
@@ -78,6 +81,36 @@ class ScrcpySession(
     private val cleanedUp = java.util.concurrent.atomic.AtomicBoolean(false)
     private val teardownLock = Any()
     @Volatile private var teardownJob: Job? = null
+
+    private fun acquireWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) return
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            val lock = wm.createWifiLock(mode, "Dioxamine:ScrcpyLowLatency")
+            lock.setReferenceCounted(false)
+            lock.acquire()
+            wifiLock = lock
+            AppLogger.i(TAG_CLIENT, "Acquired Wi-Fi low-latency lock")
+        }.onFailure {
+            AppLogger.w(TAG_CLIENT, "Could not acquire Wi-Fi lock: ${it.message}")
+        }
+    }
+
+    private fun releaseWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+                AppLogger.i(TAG_CLIENT, "Released Wi-Fi low-latency lock")
+            }
+        }
+        wifiLock = null
+    }
 
     private fun reportError(msg: String) {
         synchronized(this) {
@@ -104,6 +137,7 @@ class ScrcpySession(
 
         sessionJob = sessionScope.launch {
             awaitPreviousTeardown()
+            acquireWifiLock()
 
             var attempt = 0
             var lastErrorMsg = "Mirroring session ended"
@@ -587,6 +621,7 @@ class ScrcpySession(
     private fun cleanup() {
         if (!cleanedUp.compareAndSet(false, true)) return
         AppLogger.i(TAG_CLIENT, "Cleaning up scrcpy session streams...")
+        releaseWifiLock()
         removeHostClipboardSync()
         synchronized(recentSentToDevice) {
             recentSentToDevice.clear()

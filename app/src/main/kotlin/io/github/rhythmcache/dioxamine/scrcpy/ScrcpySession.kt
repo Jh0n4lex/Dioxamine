@@ -130,7 +130,7 @@ class ScrcpySession(
                         }
                         AppLogger.i(TAG_CLIENT, "Step 1 Complete: Asset pushed successfully")
 
-                        val serverCmd = "CLASSPATH=${Constants.DEVICE_TMP_DIR}/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server ${Constants.SCRCPY_SERVER_VERSION}${config.toServerArgs()}"
+                        val serverCmd = "CLASSPATH=${Constants.DEVICE_TMP_DIR}/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server ${Constants.SCRCPY_SERVER_VERSION} ${config.toServerArgs()}"
                         AppLogger.i(TAG_CLIENT, "Step 2: Executing server command: $serverCmd")
 
                         launch {
@@ -294,7 +294,7 @@ class ScrcpySession(
                         return@launch
                     }
                     lastErrorMsg = "Mirroring stopped unexpectedly: ${e.message}"
-                    AppLogger.e(TAG_CLIENT, "Scrcpy Session Error (attempt ${attempt + 1}/$MAX_RECONNECT_ATTEMPTS):${e.message}", e)
+                    AppLogger.e(TAG_CLIENT, "Scrcpy Session Error (attempt ${attempt + 1}/$MAX_RECONNECT_ATTEMPTS): ${e.message}", e)
                 } finally {
                     cleanup()
                 }
@@ -331,11 +331,11 @@ class ScrcpySession(
                 return client.open(endpoint)
             } catch (e: Exception) {
                 lastError = e
-                AppLogger.d(TAG_CLIENT, "Socket connect attempt $attempts/$retries failed:${e.message}")
+                AppLogger.d(TAG_CLIENT, "Socket connect attempt $attempts/$retries failed: ${e.message}")
                 delay(delayMs)
             }
         }
-        AppLogger.w(TAG_CLIENT, "Socket connect exhausted $retries retries, last error:${lastError?.message}")
+        AppLogger.w(TAG_CLIENT, "Socket connect exhausted $retries retries, last error: ${lastError?.message}")
         return null
     }
 
@@ -573,4 +573,42 @@ class ScrcpySession(
         sessionJob = null
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { stopRecording() }
-            if (config.turnScreenOff && config.videoEnabled && config.videoSource
+            if (config.turnScreenOff && config.videoEnabled && config.videoSource != "camera") {
+                runCatching { control?.sendSetDisplayPower(true) }
+            }
+            runCatching { control?.close() }
+            job?.cancel("Session stopped by user")
+            job?.join()
+            cleanup()
+            sessionScope.cancel("Session stopped by user")
+        }.also { teardownJob = it }
+    }
+
+    private fun cleanup() {
+        if (!cleanedUp.compareAndSet(false, true)) return
+        AppLogger.i(TAG_CLIENT, "Cleaning up scrcpy session streams...")
+        removeHostClipboardSync()
+        synchronized(recentSentToDevice) {
+            recentSentToDevice.clear()
+        }
+        lastAppliedFromDevice = null
+        lastSentText = null
+        runCatching { stopRecording() }
+        runCatching { control?.closeImmediately() }
+        runCatching { videoDecoder?.stop() }
+        runCatching { audioDecoder?.stop() }
+        runCatching { controlStream?.close() }
+        runCatching { audioStream?.close() }
+        runCatching { videoStream?.close() }
+        runCatching { serverStream?.close() }
+
+        videoDecoder = null
+        audioDecoder = null
+        control = null
+        recorder = null
+        controlStream = null
+        audioStream = null
+        videoStream = null
+        serverStream = null
+    }
+}

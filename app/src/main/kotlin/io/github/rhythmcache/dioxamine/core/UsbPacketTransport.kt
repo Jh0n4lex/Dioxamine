@@ -24,14 +24,14 @@ class UsbPacketTransport(
     private val iface: UsbInterface,
     private val inEndpoint: UsbEndpoint,
     private val outEndpoint: UsbEndpoint,
-    private val timeoutMs: Int = 10000
+    private val timeoutMs: Int = 3000
 ) : PacketTransport {
 
     private val sendLock = ReentrantLock()
     private val recvLock = ReentrantLock()
 
     // Read buffer aligned to USB maxPacketSize
-    private val readBuffer = ByteArray(maxOf(inEndpoint.maxPacketSize, 16384))
+    private val readBuffer = ByteArray(maxOf(inEndpoint.maxPacketSize, 4096))
     private var readBufferOffset = 0
     private var readBufferLength = 0
 
@@ -144,10 +144,6 @@ class UsbPacketTransport(
             val maxReadSize = readBuffer.size
             val ret = connection.bulkTransfer(inEndpoint, readBuffer, 0, maxReadSize, timeoutMs)
             if (ret <= 0) {
-                // Ambiguous on Android's API: could be a plain idle timeout (completely normal
-                // when no ADB traffic is flowing) or a genuine pipe/device error. We can't tell
-                // them apart here, so we surface it as -1 and let readExact() decide, based on
-                // whether we're at a safe retry point (start of a fresh packet) or not.
                 return -1
             }
             readBufferOffset = 0
@@ -160,35 +156,19 @@ class UsbPacketTransport(
     }
 
     private fun readExact(buffer: ByteArray, length: Int, allowTimeoutRetry: Boolean) {
-    var bytesRead = 0
-    var midFrameRetries = 0
-    val maxMidFrameRetries = 5
-    while (bytesRead < length) {
-        if (isClosed) throw AdbException.StreamClosed("USB transport closed during read")
-        val ret = readChunk(buffer, bytesRead, length - bytesRead)
-        if (ret == -1) {
-            if (allowTimeoutRetry && bytesRead == 0) {
-                // Nothing committed yet for this field - safe for the caller (AdbConnection's
-                // reader loop) to just call recv() again.
-                throw AdbException.Timeout("USB bulk read timed out waiting for next packet")
-            }
-            if (midFrameRetries < maxMidFrameRetries && !isClosed) {
-                midFrameRetries++
-                try {
-                    Thread.sleep(20)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    throw AdbException.StreamClosed("USB read interrupted")
+        var bytesRead = 0
+        while (bytesRead < length) {
+            if (isClosed) throw AdbException.StreamClosed("USB transport closed during read")
+            val ret = readChunk(buffer, bytesRead, length - bytesRead)
+            if (ret == -1) {
+                if (allowTimeoutRetry && bytesRead == 0) {
+                    throw AdbException.Timeout("USB bulk read timed out waiting for next packet")
                 }
-                continue
+                throw AdbException.Transport("USB bulk read failed after $bytesRead/$length bytes (mid-frame timeout or error)")
             }
-            // Exhausted retries mid-frame - must be fatal.
-            throw AdbException.Transport("USB bulk read failed after $bytesRead/$length bytes (mid-frame timeout or error)")
+            bytesRead += ret
         }
-        midFrameRetries = 0
-        bytesRead += ret
     }
-}
 
     override fun close() {
         if (isClosed) return
@@ -200,9 +180,6 @@ class UsbPacketTransport(
     companion object {
         val ADB_INTERFACE_MATCHER = UsbInterfaceMatcher(0xFF, 0x42, 0x01)
 
-        /**
-         * Scans a UsbDevice for an interface matching the specified class/subclass/protocol.
-         */
         fun findMatchingInterface(device: UsbDevice, matcher: UsbInterfaceMatcher): UsbInterface? {
             for (i in 0 until device.interfaceCount) {
                 val iface = device.getInterface(i)
@@ -215,16 +192,10 @@ class UsbPacketTransport(
             return null
         }
 
-        /**
-         * Scans a UsbDevice for an ADB interface (Class 0xFF / Subclass 0x42 / Protocol 0x01).
-         */
         fun findAdbInterface(device: UsbDevice): UsbInterface? {
             return findMatchingInterface(device, ADB_INTERFACE_MATCHER)
         }
 
-        /**
-         * Discovers USB bulk IN and OUT endpoints from an ADB UsbInterface.
-         */
         fun findAdbEndpoints(iface: UsbInterface): Pair<UsbEndpoint, UsbEndpoint>? {
             var inEp: UsbEndpoint? = null
             var outEp: UsbEndpoint? = null

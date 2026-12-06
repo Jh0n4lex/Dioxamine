@@ -70,6 +70,9 @@ class ScrcpySession(
     companion object {
         private const val TAG_CLIENT = "SCRCPY_CLIENT"
         private const val TAG_SERVER = "SCRCPY_SERVER"
+        private const val MAX_RECONNECT_ATTEMPTS = 5
+        private const val RECONNECT_DELAY_MS = 800L
+        private const val STABLE_SESSION_MS = 10_000L
     }
 
     private val cleanedUp = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -100,191 +103,220 @@ class ScrcpySession(
         errorReported = false
 
         sessionJob = sessionScope.launch {
-            try {
-                awaitPreviousTeardown()
-                runCatching {
-                    val killStream = client.open("shell:pkill -f com.genymobile.scrcpy.Server || killall com.genymobile.scrcpy.Server")
-                    val buf = ByteArray(128)
-                    runCatching { killStream.read(buf) }
-                    killStream.close()
-                }
+            awaitPreviousTeardown()
 
-                AppLogger.i(TAG_CLIENT, "Step 1: Pushing scrcpy-server.jar asset to device ${Constants.DEVICE_TMP_DIR}/...")
-                withContext(Dispatchers.IO) {
-                    context.assets.open("scrcpy-server.jar").use { input ->
-                        client.sync.push(input, "${Constants.DEVICE_TMP_DIR}/scrcpy-server.jar")
-                    }
-                }
-                AppLogger.i(TAG_CLIENT, "Step 1 Complete: Asset pushed successfully")
+            var attempt = 0
+            var lastErrorMsg = "Mirroring session ended"
 
-                val serverCmd = "CLASSPATH=${Constants.DEVICE_TMP_DIR}/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server ${Constants.SCRCPY_SERVER_VERSION} ${config.toServerArgs()}"
-                AppLogger.i(TAG_CLIENT, "Step 2: Executing server command: $serverCmd")
+            while (!stoppedByUser && isActive) {
+                cleanedUp.set(false)
+                socketsConnected = false
+                val attemptStartMs = SystemClock.uptimeMillis()
 
-                launch {
-                    try {
-                        AppLogger.i(TAG_CLIENT, "Server shell starting")
-                        val stream = client.open("shell:$serverCmd")
-                        serverStream = stream
-                        AppLogger.i(TAG_CLIENT, "Server shell connected, reading stdout...")
+                try {
+                    coroutineScope {
+                        runCatching {
+                            val killStream = client.open("shell:pkill -f com.genymobile.scrcpy.Server || killall com.genymobile.scrcpy.Server")
+                            val buf = ByteArray(128)
+                            runCatching { killStream.read(buf) }
+                            killStream.close()
+                        }
 
-                        val buf = ByteArray(4096)
-                        val lineBuilder = StringBuilder()
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val n = stream.read(buf)
-                            if (n == -1) break
-                            val chunk = String(buf, 0, n, Charsets.UTF_8)
-                            lineBuilder.append(chunk)
-                            var idx: Int
-                            while (lineBuilder.indexOf("\n").also { idx = it } >= 0) {
-                                val line = lineBuilder.substring(0, idx).trimEnd('\r')
-                                if (line.isNotBlank()) AppLogger.raw(TAG_SERVER, line)
-                                lineBuilder.delete(0, idx + 1)
+                        AppLogger.i(TAG_CLIENT, "Step 1: Pushing scrcpy-server.jar asset to device ${Constants.DEVICE_TMP_DIR}/...")
+                        withContext(Dispatchers.IO) {
+                            context.assets.open("scrcpy-server.jar").use { input ->
+                                client.sync.push(input, "${Constants.DEVICE_TMP_DIR}/scrcpy-server.jar")
                             }
                         }
-                        if (lineBuilder.isNotBlank()) AppLogger.raw(TAG_SERVER, lineBuilder.toString())
-                        AppLogger.i(TAG_CLIENT, "Server shell stdout stream ended (EOF)")
+                        AppLogger.i(TAG_CLIENT, "Step 1 Complete: Asset pushed successfully")
 
-                        if (!stoppedByUser) {
-                            val msg = if (!socketsConnected) {
-                                context.getString(io.github.rhythmcache.dioxamine.R.string.scrcpy_server_start_failed)
-                            } else {
-                                context.getString(io.github.rhythmcache.dioxamine.R.string.scrcpy_server_terminated)
-                            }
-                            reportError(msg)
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (!stoppedByUser) {
-                            AppLogger.e(TAG_CLIENT, "Server shell exception", e)
-                            reportError("Server shell exception: ${e.message}")
-                        } else {
-                            AppLogger.d(TAG_CLIENT, "Server shell closed during shutdown: ${e.message}")
-                        }
-                    } finally {
-                        AppLogger.i(TAG_CLIENT, "Server shell coroutine finished")
-                    }
-                }
+                        val serverCmd = "CLASSPATH=${Constants.DEVICE_TMP_DIR}/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server ${Constants.SCRCPY_SERVER_VERSION}${config.toServerArgs()}"
+                        AppLogger.i(TAG_CLIENT, "Step 2: Executing server command: $serverCmd")
 
-                delay(300)
-
-                // Sockets are accepted in order: video (if enabled), audio (if enabled), control (if enabled)
-                if (config.videoEnabled) {
-                    AppLogger.i(TAG_CLIENT, "Step 3: Connecting to video socket...")
-                    videoStream = connectSocket(AdbEndpoint.LocalAbstract("scrcpy"), 25, 200)
-                        ?: throw Exception("Failed to connect to scrcpy video socket after retries")
-                    socketsConnected = true
-                }
-
-                if (config.audioEnabled) {
-                    AppLogger.i(TAG_CLIENT, "Step 3.x: Connecting to audio socket...")
-                    audioStream = connectSocket(AdbEndpoint.LocalAbstract("scrcpy"), 25, 200)
-                        ?: throw Exception("Failed to connect to scrcpy audio socket after retries")
-                    socketsConnected = true
-                }
-
-                if (config.controlEnabled) {
-                    AppLogger.i(TAG_CLIENT, "Step 3.x: Connecting to control socket...")
-                    controlStream = connectSocket(AdbEndpoint.LocalAbstract("scrcpy"), 25, 200)
-                        ?: throw Exception("Failed to connect to scrcpy control socket after retries")
-                    socketsConnected = true
-                }
-
-                var audioJob: Job? = null
-                val currentAudioStream = audioStream
-                if (config.audioEnabled && currentAudioStream != null) {
-                    audioJob = launch {
-                        val decoder = ScrcpyAudioDecoder()
-                        audioDecoder = decoder
-                        decoder.decodeAudioStream(currentAudioStream)
-                    }
-                }
-
-                val currentControlStream = controlStream
-                if (config.controlEnabled && currentControlStream != null) {
-                    control = ScrcpyControl(
-                        parentScope = this,
-                        stream = currentControlStream,
-                        videoWidth = { videoWidth },
-                        videoHeight = { videoHeight },
-                        onClipboardReceived = { text ->
-                            handleDeviceClipboard(text)
-                        }
-                    )
-
-                    if (clipboardSyncEnabled) {
-                        setupHostClipboardSync()
-                    }
-
-                    if (config.turnScreenOff && config.videoEnabled && config.videoSource != "camera") {
-                        AppLogger.i(TAG_CLIENT, "Sending SET_DISPLAY_POWER(off) via control channel")
-                        control?.sendSetDisplayPower(false)
-                    }
-
-                    if (config.videoSource == "virtual" && !config.newDisplayApp.isNullOrBlank()) {
                         launch {
-                            delay(500)
-                            if (!stoppedByUser) {
-                                AppLogger.i(TAG_CLIENT, "Launching app on virtual display: ${config.newDisplayApp}")
-                                control?.sendStartApp(config.newDisplayApp)
+                            try {
+                                AppLogger.i(TAG_CLIENT, "Server shell starting")
+                                val stream = client.open("shell:$serverCmd")
+                                serverStream = stream
+                                AppLogger.i(TAG_CLIENT, "Server shell connected, reading stdout...")
+
+                                val buf = ByteArray(4096)
+                                val lineBuilder = StringBuilder()
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    val n = stream.read(buf)
+                                    if (n == -1) break
+                                    val chunk = String(buf, 0, n, Charsets.UTF_8)
+                                    lineBuilder.append(chunk)
+                                    var idx: Int
+                                    while (lineBuilder.indexOf("\n").also { idx = it } >= 0) {
+                                        val line = lineBuilder.substring(0, idx).trimEnd('\r')
+                                        if (line.isNotBlank()) AppLogger.raw(TAG_SERVER, line)
+                                        lineBuilder.delete(0, idx + 1)
+                                    }
+                                }
+                                if (lineBuilder.isNotBlank()) AppLogger.raw(TAG_SERVER, lineBuilder.toString())
+                                AppLogger.i(TAG_CLIENT, "Server shell stdout stream ended (EOF)")
+
+                                if (!stoppedByUser) {
+                                    val msg = if (!socketsConnected) {
+                                        context.getString(io.github.rhythmcache.dioxamine.R.string.scrcpy_server_start_failed)
+                                    } else {
+                                        context.getString(io.github.rhythmcache.dioxamine.R.string.scrcpy_server_terminated)
+                                    }
+                                    throw Exception(msg)
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                if (!stoppedByUser) {
+                                    AppLogger.e(TAG_CLIENT, "Server shell exception", e)
+                                    throw Exception("Server shell exception: ${e.message}", e)
+                                } else {
+                                    AppLogger.d(TAG_CLIENT, "Server shell closed during shutdown: ${e.message}")
+                                }
+                            } finally {
+                                AppLogger.i(TAG_CLIENT, "Server shell coroutine finished")
                             }
                         }
+
+                        delay(300)
+
+                        // Sockets are accepted in order: video (if enabled), audio (if enabled), control (if enabled)
+                        if (config.videoEnabled) {
+                            AppLogger.i(TAG_CLIENT, "Step 3: Connecting to video socket...")
+                            videoStream = connectSocket(AdbEndpoint.LocalAbstract("scrcpy"), 25, 200)
+                                ?: throw Exception("Failed to connect to scrcpy video socket after retries")
+                            socketsConnected = true
+                        }
+
+                        if (config.audioEnabled) {
+                            AppLogger.i(TAG_CLIENT, "Step 3.x: Connecting to audio socket...")
+                            audioStream = connectSocket(AdbEndpoint.LocalAbstract("scrcpy"), 25, 200)
+                                ?: throw Exception("Failed to connect to scrcpy audio socket after retries")
+                            socketsConnected = true
+                        }
+
+                        if (config.controlEnabled) {
+                            AppLogger.i(TAG_CLIENT, "Step 3.x: Connecting to control socket...")
+                            controlStream = connectSocket(AdbEndpoint.LocalAbstract("scrcpy"), 25, 200)
+                                ?: throw Exception("Failed to connect to scrcpy control socket after retries")
+                            socketsConnected = true
+                        }
+
+                        var audioJob: Job? = null
+                        val currentAudioStream = audioStream
+                        if (config.audioEnabled && currentAudioStream != null) {
+                            audioJob = launch {
+                                val decoder = ScrcpyAudioDecoder()
+                                audioDecoder = decoder
+                                decoder.decodeAudioStream(currentAudioStream)
+                            }
+                        }
+
+                        val currentControlStream = controlStream
+                        if (config.controlEnabled && currentControlStream != null) {
+                            control = ScrcpyControl(
+                                parentScope = this,
+                                stream = currentControlStream,
+                                videoWidth = { videoWidth },
+                                videoHeight = { videoHeight },
+                                onClipboardReceived = { text ->
+                                    handleDeviceClipboard(text)
+                                }
+                            )
+
+                            if (clipboardSyncEnabled) {
+                                setupHostClipboardSync()
+                            }
+
+                            if (config.turnScreenOff && config.videoEnabled && config.videoSource != "camera") {
+                                AppLogger.i(TAG_CLIENT, "Sending SET_DISPLAY_POWER(off) via control channel")
+                                control?.sendSetDisplayPower(false)
+                            }
+
+                            if (config.videoSource == "virtual" && !config.newDisplayApp.isNullOrBlank()) {
+                                launch {
+                                    delay(500)
+                                    if (!stoppedByUser) {
+                                        AppLogger.i(TAG_CLIENT, "Launching app on virtual display: ${config.newDisplayApp}")
+                                        control?.sendStartApp(config.newDisplayApp)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (config.videoEnabled) {
+                            val currentVideoStream = videoStream ?: throw Exception("Video stream not available")
+                            val surface = holder?.surface ?: throw IllegalArgumentException("SurfaceHolder is required when video is enabled")
+                            AppLogger.i(TAG_CLIENT, "Step 4: Initializing MediaCodec video decoder pipeline...")
+                            val targetWidth = if (config.maxSize > 0) config.maxSize else 1920
+                            val targetHeight = if (config.maxSize > 0) config.maxSize else 1080
+
+                            val decoder = ScrcpyDecoder(
+                                surface = surface,
+                                defaultWidth = targetWidth,
+                                defaultHeight = targetHeight,
+                                onDimensionsParsed = { w, h ->
+                                    videoWidth = w
+                                    videoHeight = h
+                                    onDimensions(w, h)
+                                },
+                                isStoppedByUser = { stoppedByUser }
+                            )
+                            videoDecoder = decoder
+
+                            val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                            if (prefs.getBoolean("scrcpy_auto_record", false)) {
+                                startRecording()
+                            }
+
+                            decoder.decodeStream(currentVideoStream)
+                        } else if (config.audioEnabled) {
+                            AppLogger.i(TAG_CLIENT, "Video disabled - running in audio-only streaming mode")
+                            val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                            if (prefs.getBoolean("scrcpy_auto_record", false)) {
+                                startRecording()
+                            }
+                            audioJob?.join()
+                        } else {
+                            awaitCancellation()
+                        }
                     }
-                }
-
-                if (config.videoEnabled) {
-                    val currentVideoStream = videoStream ?: throw Exception("Video stream not available")
-                    val surface = holder?.surface ?: throw IllegalArgumentException("SurfaceHolder is required when video is enabled")
-                    AppLogger.i(TAG_CLIENT, "Step 4: Initializing MediaCodec video decoder pipeline...")
-                    val targetWidth = if (config.maxSize > 0) config.maxSize else 1920
-                    val targetHeight = if (config.maxSize > 0) config.maxSize else 1080
-
-                    val decoder = ScrcpyDecoder(
-                        surface = surface,
-                        defaultWidth = targetWidth,
-                        defaultHeight = targetHeight,
-                        onDimensionsParsed = { w, h ->
-                            videoWidth = w
-                            videoHeight = h
-                            onDimensions(w, h)
-                        },
-                        isStoppedByUser = { stoppedByUser }
-                    )
-                    videoDecoder = decoder
-
-                    val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-                    if (prefs.getBoolean("scrcpy_auto_record", false)) {
-                        startRecording()
-                    }
-
-                    decoder.decodeStream(currentVideoStream)
-                } else if (config.audioEnabled) {
-                    AppLogger.i(TAG_CLIENT, "Video disabled - running in audio-only streaming mode")
-                    val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-                    if (prefs.getBoolean("scrcpy_auto_record", false)) {
-                        startRecording()
-                    }
-                    audioJob?.join()
-                } else {
-                    awaitCancellation()
-                }
-            } catch (e: Exception) {
-                if (e is CancellationException) {
+                } catch (e: CancellationException) {
                     AppLogger.i(TAG_CLIENT, "Scrcpy session cancelled")
+                    cleanup()
+                    return@launch
+                } catch (e: Exception) {
+                    if (stoppedByUser) {
+                        AppLogger.i(TAG_CLIENT, "Scrcpy session ended by user")
+                        cleanup()
+                        return@launch
+                    }
+                    lastErrorMsg = "Mirroring stopped unexpectedly: ${e.message}"
+                    AppLogger.e(TAG_CLIENT, "Scrcpy Session Error (attempt ${attempt + 1}/$MAX_RECONNECT_ATTEMPTS):${e.message}", e)
+                } finally {
+                    cleanup()
+                }
+
+                if (stoppedByUser || !isActive) {
                     return@launch
                 }
-                if (stoppedByUser) {
-                    AppLogger.i(TAG_CLIENT, "Scrcpy session ended by user")
+
+                val elapsedMs = SystemClock.uptimeMillis() - attemptStartMs
+                if (socketsConnected && elapsedMs > STABLE_SESSION_MS) {
+                    attempt = 0
+                } else {
+                    attempt++
+                }
+
+                if (attempt >= MAX_RECONNECT_ATTEMPTS) {
+                    reportError(lastErrorMsg)
                     return@launch
                 }
-                AppLogger.e(TAG_CLIENT, "Scrcpy Session Error: ${e.message}", e)
-                reportError("Mirroring stopped unexpectedly: ${e.message}")
-            } finally {
-                cleanup()
-                if (!stoppedByUser) {
-                    reportError("Mirroring session ended")
-                }
+
+                AppLogger.w(TAG_CLIENT, "Auto-reconnecting scrcpy session in ${RECONNECT_DELAY_MS}ms (attempt $attempt/$MAX_RECONNECT_ATTEMPTS)...")
+                delay(RECONNECT_DELAY_MS)
             }
         }
     }
@@ -299,11 +331,11 @@ class ScrcpySession(
                 return client.open(endpoint)
             } catch (e: Exception) {
                 lastError = e
-                AppLogger.d(TAG_CLIENT, "Socket connect attempt $attempts/$retries failed: ${e.message}")
+                AppLogger.d(TAG_CLIENT, "Socket connect attempt $attempts/$retries failed:${e.message}")
                 delay(delayMs)
             }
         }
-        AppLogger.w(TAG_CLIENT, "Socket connect exhausted $retries retries, last error: ${lastError?.message}")
+        AppLogger.w(TAG_CLIENT, "Socket connect exhausted $retries retries, last error:${lastError?.message}")
         return null
     }
 
@@ -541,42 +573,4 @@ class ScrcpySession(
         sessionJob = null
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { stopRecording() }
-            if (config.turnScreenOff && config.videoEnabled && config.videoSource != "camera") {
-                runCatching { control?.sendSetDisplayPower(true) }
-            }
-            runCatching { control?.close() }
-            job?.cancel("Session stopped by user")
-            job?.join()
-            cleanup()
-            sessionScope.cancel("Session stopped by user")
-        }.also { teardownJob = it }
-    }
-
-    private fun cleanup() {
-        if (!cleanedUp.compareAndSet(false, true)) return
-        AppLogger.i(TAG_CLIENT, "Cleaning up scrcpy session streams...")
-        removeHostClipboardSync()
-        synchronized(recentSentToDevice) {
-            recentSentToDevice.clear()
-        }
-        lastAppliedFromDevice = null
-        lastSentText = null
-        runCatching { stopRecording() }
-        runCatching { control?.closeImmediately() }
-        runCatching { videoDecoder?.stop() }
-        runCatching { audioDecoder?.stop() }
-        runCatching { controlStream?.close() }
-        runCatching { audioStream?.close() }
-        runCatching { videoStream?.close() }
-        runCatching { serverStream?.close() }
-
-        videoDecoder = null
-        audioDecoder = null
-        control = null
-        recorder = null
-        controlStream = null
-        audioStream = null
-        videoStream = null
-        serverStream = null
-    }
-}
+            if (config.turnScreenOff && config.videoEnabled && config.videoSource
